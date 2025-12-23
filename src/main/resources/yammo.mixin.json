@@ -4,11 +4,11 @@
   "compatibilityLevel": "JAVA_21",
   "refmap": "yammo.mixin-refmap.json",
   "mixins": [
-    "cold_sweat.BlockTempModifierAccessor",
-    "cold_sweat.WorldHelperAccessor",
     "curios.CurioInventoryCapabilityMixin",
     "minecraft.DataFixersMixin",
+    "minecraft.ServerFunctionLibraryMixin",
     "minecraft.StructureTemplateManagerMixin",
+    "minecraft.TimerQueueMixin",
     "minecraft.UtilMixin"
   ],
   "client": [

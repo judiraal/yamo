@@ -1,6 +1,12 @@
 package com.judiraal.yammo;
 
+import com.google.common.collect.ImmutableSet;
 import com.judiraal.yammo.mods.minecraft.LazyDataFixerBuilder;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.fml.event.config.ModConfigEvent;
@@ -10,6 +16,7 @@ import net.neoforged.neoforge.common.ModConfigSpec;
 import org.apache.commons.lang3.tuple.Pair;
 
 import java.lang.module.ModuleDescriptor;
+import java.util.Set;
 
 @EventBusSubscriber(modid = Yammo.MOD_ID, bus = EventBusSubscriber.Bus.MOD)
 public class YammoConfig {
@@ -28,6 +35,8 @@ public class YammoConfig {
     public static ModConfigSpec.BooleanValue asyncStructureUpgrade;
     public static ModConfigSpec.BooleanValue displayStructureUpgradeMessage;
     public static ModConfigSpec.BooleanValue fixMemoryIssues;
+    private static ModConfigSpec.ConfigValue<List<String>> removeFunctionDatapacksList;
+    public static Set<String> removeFunctionDatapacks;
 
     public static boolean fixColdSweatBlockTemp;
     public static boolean fixCuriosSlowFirstCurio;
@@ -43,6 +52,8 @@ public class YammoConfig {
                 .define("displayStructureUpgradeMessage", true);
         fixMemoryIssues = builder.comment("Fix multiple issues caused by mods caching objects that prevent the correct disposal of dimensions and integrated servers.")
                 .define("fixMemoryIssues", true);
+        removeFunctionDatapacksList = builder.comment("Set of mod IDs whose datapack functions should be removed.")
+                .define("removeFunctionDatapacks", new ArrayList<>());
         builder.build();
     }
 
@@ -51,6 +62,7 @@ public class YammoConfig {
         if (!lazyDFU.get()) LazyDataFixerBuilder.forceDFU();
         fixColdSweatBlockTemp = fixMemoryIssues.get() && !isBlockTempFixedByMoreSweat();
         fixCuriosSlowFirstCurio = fixMemoryIssues.get() && !isBlockTempFixedByMoreSweat();
+        removeFunctionDatapacks = ImmutableSet.copyOf(removeFunctionDatapacksList.get());
     }
 
     private static boolean isBlockTempFixedByMoreSweat() {

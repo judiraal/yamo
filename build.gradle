@@ -43,6 +43,7 @@ base {
 }
 
 java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+minecraft.accessTransformers.file rootProject.file('src/main/resources/META-INF/accesstransformer.cfg')
 
 runs {
     configureEach {
@@ -79,9 +80,8 @@ configurations {
 dependencies {
     implementation "net.neoforged:neoforge:${neo_version}"
 
-    compileOnly "curse.maven:irons-spells-n-spellbooks-855414:6312581"
-    compileOnly "curse.maven:curios-309927:6296219"
-    compileOnly "curse.maven:cold-sweat-506194:6176789"
+    compileOnly "curse.maven:irons-spells-n-spellbooks-855414:7271541"
+    compileOnly "curse.maven:curios-309927:6529130"
 }
 
 tasks.withType(ProcessResources).configureEach {
