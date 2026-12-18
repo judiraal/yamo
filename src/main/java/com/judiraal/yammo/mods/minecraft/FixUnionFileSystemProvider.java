@@ -3,201 +3,227 @@ package com.judiraal.yammo.mods.minecraft;
 import com.google.common.hash.HashCode;
 import com.google.common.hash.Hashing;
 import com.judiraal.yammo.Yammo;
-import cpw.mods.niofs.union.UnionFileSystem;
-import cpw.mods.niofs.union.UnionFileSystemProvider;
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.fml.common.EventBusSubscriber;
-import net.neoforged.fml.event.lifecycle.FMLConstructModEvent;
+import com.judiraal.yammo.mods.StartupOptions;
+import net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.neoforged.fml.loading.FMLPaths;
-import net.neoforged.jarjar.nio.pathfs.PathFileSystem;
-import net.neoforged.jarjar.nio.pathfs.PathFileSystemProvider;
-import net.neoforged.jarjar.nio.util.Lazy;
 import sun.misc.Unsafe;
 
 import java.io.File;
-import java.io.IOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
-import java.lang.reflect.AccessibleObject;
-import java.lang.reflect.Field;
 import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
-import java.nio.file.*;
+import java.nio.file.FileSystem;
+import java.nio.file.Path;
 import java.nio.file.spi.FileSystemProvider;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.*;
+import java.util.concurrent.locks.ReadWriteLock;
 
-@EventBusSubscriber(bus = EventBusSubscriber.Bus.MOD)
-public class FixUnionFileSystemProvider {
-    private static final Class<?> ZFS_CLASS;
-    private static final Class<?> BAC_CLASS;
-    private static final Class<?> ZIP_SOURCE_CLASS;
+/** One serialized pass after parallel mod construction. No process-wide cache of loader objects. */
+public final class FixUnionFileSystemProvider {
+    private final Map<HashCode, byte[]> directories = new HashMap<>();
+    private final Set<String> failures = new HashSet<>();
+    private final Path directory;
+    private final StartupOptions options;
+    private int moved;
+    private long bytes;
+    private long shared;
 
-    private static final MethodHandle H_ZIP_FILE_SYSTEM_CH;
-    private static final MethodHandle H_ZIP_FILE_SYSTEM_SET_CH;
-    private static final MethodHandle H_ZIP_FILE_SYSTEM_CEN;
-    private static final MethodHandle H_ZIP_FILE_SYSTEM_SET_CEN;
-    private static final MethodHandle H_ZIP_SOURCE_CEN;
-    private static final MethodHandle H_ZIP_SOURCE_SET_CEN;
-    private static final MethodHandle H_ZIP_SOURCE_FILES;
-    private static final MethodHandle H_ZIP_SOURCE_KEY_FILE;
-    private static final MethodHandle H_FILE_CHANNEL_IMPL_UNINTERRUPTIBLE;
-    private static final MethodHandle H_PFS_FILESYSTEMS;
-    private static final MethodHandle H_PFS_INNERSYSTEM;
-    private static final MethodHandle H_UFS_FILESYSTEMS;
-    private static final MethodHandle H_UFS_EMBEDDED_MAP;
-    private static final MethodHandle H_EMBEDDED_METADATA_CONSTRUCTOR;
-    private static final MethodHandle H_EMBEDDED_METADATA_FS;
-    private static final MethodHandle H_BAC_BUFFER;
+    FixUnionFileSystemProvider(Path directory, StartupOptions options) {
+        this.directory = directory;
+        this.options = options;
+    }
 
-    private static final Unsafe UNSAFE;
+    public static void setup(FMLCommonSetupEvent event) {
+        event.enqueueWork(() -> new FixUnionFileSystemProvider(
+                FMLPaths.GAMEDIR.get().resolve("cache/mods"), StartupOptions.current()).run());
+    }
 
-    private static final Path BASE_PATH = FMLPaths.getOrCreateGameRelativePath(Path.of("cache", "mods"));
+    @FunctionalInterface
+    private interface Attempt {
+        void run() throws Throwable;
+    }
 
-    static {
+    // MethodHandle.invoke declares Throwable. Unsupported internals must never prevent startup.
+    @SuppressWarnings("removal")
+    private void attempt(String feature, Attempt action) {
         try {
-            Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            UNSAFE = (Unsafe) f.get(null);
-
-            var lookupField = MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
-            var lookup = (MethodHandles.Lookup) UNSAFE.getObject(UNSAFE.staticFieldBase(lookupField), UNSAFE.staticFieldOffset(lookupField));
-
-            BAC_CLASS = Class.forName("jdk.nio.zipfs.ByteArrayChannel");
-            ZFS_CLASS = Class.forName("jdk.nio.zipfs.ZipFileSystem");
-            H_ZIP_FILE_SYSTEM_CH = lookup.findGetter(ZFS_CLASS, "ch", SeekableByteChannel.class);
-            H_ZIP_FILE_SYSTEM_SET_CH = lookup.findSetter(ZFS_CLASS, "ch", SeekableByteChannel.class);
-            H_ZIP_FILE_SYSTEM_CEN = lookup.findGetter(ZFS_CLASS, "cen", byte[].class);
-            H_ZIP_FILE_SYSTEM_SET_CEN = lookup.findSetter(ZFS_CLASS, "cen", byte[].class);
-
-            ZIP_SOURCE_CLASS = Class.forName("java.util.zip.ZipFile$Source");
-            H_ZIP_SOURCE_CEN = lookup.findGetter(ZIP_SOURCE_CLASS, "cen", byte[].class);
-            H_ZIP_SOURCE_SET_CEN = lookup.findSetter(ZIP_SOURCE_CLASS, "cen", byte[].class);
-            H_ZIP_SOURCE_FILES = lookup.findStaticGetter(ZIP_SOURCE_CLASS, "files", HashMap.class);
-
-            var clazz = Class.forName("java.util.zip.ZipFile$Source$Key");
-            H_ZIP_SOURCE_KEY_FILE = lookup.findGetter(clazz, "file", File.class);
-
-            clazz = Class.forName("sun.nio.ch.FileChannelImpl");
-            H_FILE_CHANNEL_IMPL_UNINTERRUPTIBLE = lookup.findSpecial(clazz, "setUninterruptible", MethodType.methodType(void.class), clazz);
-
-            clazz = Class.forName("net.neoforged.jarjar.nio.pathfs.PathFileSystemProvider");
-            H_PFS_FILESYSTEMS = lookup.findGetter(clazz, "fileSystems", Map.class);
-
-            clazz = Class.forName("net.neoforged.jarjar.nio.pathfs.PathFileSystem");
-            H_PFS_INNERSYSTEM = lookup.findGetter(clazz, "innerSystem", Lazy.class);
-
-            clazz = Class.forName("cpw.mods.niofs.union.UnionFileSystemProvider");
-            H_UFS_FILESYSTEMS = lookup.findGetter(clazz, "fileSystems", Map.class);
-
-            clazz = Class.forName("cpw.mods.niofs.union.UnionFileSystem");
-            H_UFS_EMBEDDED_MAP = lookup.findGetter(clazz, "embeddedFileSystems", Map.class);
-
-            clazz = Class.forName("cpw.mods.niofs.union.UnionFileSystem$EmbeddedFileSystemMetadata");
-            H_EMBEDDED_METADATA_CONSTRUCTOR = lookup.findConstructor(clazz, MethodType.methodType(void.class, Path.class, FileSystem.class, SeekableByteChannel.class));
-            H_EMBEDDED_METADATA_FS = lookup.findGetter(clazz, "fs", FileSystem.class);
-
-            clazz = Class.forName("jdk.nio.zipfs.ByteArrayChannel");
-            H_BAC_BUFFER = lookup.findGetter(clazz, "buf", byte[].class);
-
-            Files.createDirectories(BASE_PATH);
-        } catch (IOException | NoSuchFieldException | IllegalAccessException | ClassNotFoundException | NoSuchMethodException e) {
-            throw new RuntimeException(e);
+            action.run();
+        } catch (VirtualMachineError | ThreadDeath fatal) {
+            throw fatal;
+        } catch (Throwable failure) {
+            if (failures.add(feature)) Yammo.LOGGER.warn("YAMO skipped {}: {}", feature, failure.toString());
         }
     }
 
-    @SubscribeEvent
-    public static void fixUFSP(FMLConstructModEvent event) {
-        FileSystemProvider.installedProviders().stream()
-                .filter(f -> f instanceof UnionFileSystemProvider)
-                .forEach(FixUnionFileSystemProvider::fixUFSP);
-        FileSystemProvider.installedProviders().stream()
-                .filter(f -> f instanceof PathFileSystemProvider)
-                .forEach(FixUnionFileSystemProvider::fixPFSP);
-        fixZipFileSource();
-        CEN_CACHE.clear();
-        CEN_CACHE = null;
+    private void run() {
+        if (!options.offloadJars() && !options.deduplicateZipIndexes()) return;
+        if (Runtime.version().feature() != 21) {
+            Yammo.LOGGER.warn("YAMO skips private ZIP optimizations outside Java 21");
+            return;
+        }
+        attempt("ZIP access", () -> {
+            var lookup = privateLookup();
+            if (options.offloadJars()) attempt("nested jar access", () -> visit(lookup, new StartupOptions(false, true, false)));
+            if (options.deduplicateZipIndexes()) {
+                attempt("ZIP index access", () -> visit(lookup, new StartupOptions(false, false, true)));
+                attempt("ZipFile index", () -> sources(lookup));
+            }
+        });
+        Yammo.LOGGER.info("YAMO moved {} nested jars ({} bytes), shared {} ZIP index bytes, skipped {}",
+                moved, bytes, shared, failures);
+    }
+
+    private void visit(MethodHandles.Lookup lookup, StartupOptions features) throws Throwable {
+        var access = new ZipAccess(lookup, features);
+        for (var provider : FileSystemProvider.installedProviders()) {
+            switch (provider.getClass().getName()) {
+                case "cpw.mods.niofs.union.UnionFileSystemProvider" ->
+                        attempt("UnionFileSystem", () -> unions(lookup, provider, access));
+                case "net.neoforged.jarjar.nio.pathfs.PathFileSystemProvider" ->
+                        attempt("PathFileSystem", () -> paths(lookup, provider, access));
+            }
+        }
+    }
+
+    private static MethodHandles.Lookup privateLookup() throws ReflectiveOperationException {
+        var field = Unsafe.class.getDeclaredField("theUnsafe");
+        field.setAccessible(true);
+        var unsafe = (Unsafe)field.get(null);
+        var lookup = MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
+        return (MethodHandles.Lookup)unsafe.getObject(unsafe.staticFieldBase(lookup), unsafe.staticFieldOffset(lookup));
+    }
+
+    private static List<?> systems(MethodHandles.Lookup lookup, FileSystemProvider provider) throws Throwable {
+        var getter = lookup.findGetter(provider.getClass(), "fileSystems", Map.class);
+        return new ArrayList<>(((Map<?, ?>)getter.invoke(provider)).values());
+    }
+
+    private void paths(MethodHandles.Lookup lookup, FileSystemProvider provider, ZipAccess access) throws Throwable {
+        var lazy = Class.forName("net.neoforged.jarjar.nio.util.Lazy");
+        var inner = lookup.findGetter(Class.forName("net.neoforged.jarjar.nio.pathfs.PathFileSystem"), "innerSystem", lazy);
+        var value = lookup.findGetter(lazy, "value", Object.class);
+        for (var fs : systems(lookup, provider)) {
+            // Do not initialize a dormant supplier for the sake of optimizing it.
+            Object existing = value.invoke(inner.invoke(fs));
+            if (existing instanceof FileSystem nested) optimize(access, nested, null);
+        }
+    }
+
+    @FunctionalInterface
+    interface Metadata {
+        void install(SeekableByteChannel oldChannel, FileChannel newChannel) throws Throwable;
     }
 
     @SuppressWarnings("unchecked")
-    private static void fixZipFileSource() {
-        try {
-            var files = (Map<Object, Object>) H_ZIP_SOURCE_FILES.invoke();
-            for (var e: files.entrySet()) {
-                var f = (File) H_ZIP_SOURCE_KEY_FILE.invoke(e.getKey());
-                if (!f.toString().endsWith(".jar")) continue;
-                byte[] current_cen = (byte[]) H_ZIP_SOURCE_CEN.invoke(e.getValue());
-                HashCode code = Hashing.murmur3_128().hashBytes(current_cen);
-                byte[] stored_cen = CEN_CACHE.get(code);
-                if (stored_cen == null)
-                    CEN_CACHE.put(code, current_cen);
-                else
-                    H_ZIP_SOURCE_SET_CEN.invoke(e.getValue(), stored_cen);
+    private void unions(MethodHandles.Lookup lookup, FileSystemProvider provider, ZipAccess access) throws Throwable {
+        var entries = lookup.findGetter(Class.forName("cpw.mods.niofs.union.UnionFileSystem"), "embeddedFileSystems", Map.class);
+        var type = Class.forName("cpw.mods.niofs.union.UnionFileSystem$EmbeddedFileSystemMetadata");
+        var fileSystem = lookup.findGetter(type, "fs", FileSystem.class);
+        var channel = lookup.findGetter(type, "fsCh", SeekableByteChannel.class);
+        var create = lookup.findConstructor(type, MethodType.methodType(void.class, Path.class, FileSystem.class, SeekableByteChannel.class));
+        for (var union : systems(lookup, provider)) {
+            var map = (Map<Path, Object>)entries.invoke(union);
+            for (var entry : map.entrySet()) {
+                Object previous = entry.getValue();
+                var fs = (FileSystem)fileSystem.invoke(previous);
+                optimize(access, fs, (old, next) -> {
+                    if (channel.invoke(previous) != old) throw new IllegalStateException("Unexpected embedded channel");
+                    var updated = create.invoke(entry.getKey(), fs, next);
+                    if (!map.replace(entry.getKey(), previous, updated)) throw new IllegalStateException("Metadata changed");
+                });
             }
-        } catch (Throwable t) {
-            Yammo.LOGGER.warn("error fixing ZipFileSource", t);
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static void fixPFSP(FileSystemProvider fileSystemProvider) {
-        try {
-            var mapFileSystems = (Map<String, PathFileSystem>) H_PFS_FILESYSTEMS.invoke(fileSystemProvider);
+    /** Resolve required handles before any change, scoped to this pass and the enabled features. */
+    static final class ZipAccess {
+        final Class<?> zip = Class.forName("jdk.nio.zipfs.ZipFileSystem");
+        final MethodHandle lock, index, setIndex, channel, setChannel, buffer, uninterruptible;
 
-            for (var pfs: mapFileSystems.entrySet()) {
-                var innerSystem = ((Lazy<FileSystem>) H_PFS_INNERSYSTEM.invoke(pfs.getValue())).get();
-                tryUpdateZipFileSystem(pfs.getKey(), innerSystem);
-            }
-        } catch (Throwable t) {
-            Yammo.LOGGER.warn("error fixing PFSP", t);
+        ZipAccess(StartupOptions options) throws ReflectiveOperationException {
+            this(privateLookup(), options);
+        }
+
+        private ZipAccess(MethodHandles.Lookup lookup, StartupOptions options) throws ReflectiveOperationException {
+            lock = lookup.findGetter(zip, "rwlock", ReadWriteLock.class);
+            if (options.deduplicateZipIndexes()) {
+                index = lookup.findGetter(zip, "cen", byte[].class);
+                setIndex = lookup.findSetter(zip, "cen", byte[].class);
+            } else index = setIndex = null;
+            if (options.offloadJars()) {
+                channel = lookup.findGetter(zip, "ch", SeekableByteChannel.class);
+                setChannel = lookup.findSetter(zip, "ch", SeekableByteChannel.class);
+                buffer = lookup.findGetter(Class.forName("jdk.nio.zipfs.ByteArrayChannel"), "buf", byte[].class);
+                var impl = Class.forName("sun.nio.ch.FileChannelImpl");
+                uninterruptible = lookup.findSpecial(impl, "setUninterruptible", MethodType.methodType(void.class), impl);
+            } else channel = setChannel = buffer = uninterruptible = null;
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static void fixUFSP(FileSystemProvider fileSystemProvider) {
-        try {
-            var mapFileSystems = (Map<String, UnionFileSystem>) H_UFS_FILESYSTEMS.invoke(fileSystemProvider);
-
-            for (var ufs: mapFileSystems.entrySet()) {
-                var mapEmbedded = (Map<Path, Object>) H_UFS_EMBEDDED_MAP.invoke(ufs.getValue());
-                for (var e: mapEmbedded.entrySet()) {
-                    var fs = (FileSystem) H_EMBEDDED_METADATA_FS.invoke(e.getValue());
-                    var sbc = tryUpdateZipFileSystem(ufs.getKey(), fs);
-                    if (sbc != null) e.setValue(H_EMBEDDED_METADATA_CONSTRUCTOR.invoke(e.getKey(), fs, sbc));
-                }
+    void optimize(ZipAccess access, FileSystem fs, Metadata metadata) {
+        if (fs.getClass() != access.zip) return;
+        attempt("ZIP lock", () -> {
+            var lock = ((ReadWriteLock)access.lock.invoke(fs)).writeLock();
+            if (!lock.tryLock()) return;
+            try {
+                if (!fs.isOpen()) return;
+                if (access.channel != null) attempt("nested jar", () -> swap(access, fs, metadata));
+                if (access.index != null) attempt("ZIP index",
+                        () -> share(fs, access.index, access.setIndex));
+            } finally {
+                lock.unlock();
             }
-        } catch (Throwable t) {
-            Yammo.LOGGER.warn("error fixing UFSP", t);
+        });
+    }
+
+    void swap(ZipAccess access, FileSystem fs, Metadata metadata) throws Throwable {
+        var old = (SeekableByteChannel)access.channel.invoke(fs);
+        if (!access.buffer.type().parameterType(0).isInstance(old) || !old.isOpen()) return;
+        var buffer = (byte[])access.buffer.invoke(old);
+        int length = Math.toIntExact(old.size());
+        if (length <= 0 || length > buffer.length) return;
+        var next = JarCache.open(directory, length == buffer.length ? buffer : Arrays.copyOf(buffer, length));
+        boolean installed = false;
+        try {
+            access.uninterruptible.invoke(next);
+            next.position(old.position());
+            access.setChannel.invoke(fs, next);
+            try {
+                if (metadata != null) metadata.install(old, next);
+                installed = true; // ZipFS now owns the open channel and closes it on shutdown.
+                moved++;
+                bytes += length;
+            } finally {
+                if (!installed) access.setChannel.invoke(fs, old);
+            }
+        } finally {
+            if (!installed) next.close();
         }
     }
 
-    private static Map<HashCode, byte[]> CEN_CACHE = new HashMap<>();
-
-    private static SeekableByteChannel tryUpdateZipFileSystem(String keyString, FileSystem fs) throws Throwable {
-        SeekableByteChannel sbc = null;
-        if (fs.getClass() == ZFS_CLASS) {
-            var ch = (SeekableByteChannel) H_ZIP_FILE_SYSTEM_CH.invoke(fs);
-            if (ch.getClass() == BAC_CLASS) {
-                var buffer = (byte[]) H_BAC_BUFFER.invoke(ch);
-                String fileHash = Hashing.murmur3_128().hashBytes(buffer).toString();
-                var filePath = BASE_PATH.resolve(fileHash + ".jar");
-                if (!Files.exists(filePath)) {
-                    Yammo.LOGGER.debug("saved {}kb for {}", buffer.length / 1000, keyString);
-                    Files.write(filePath, buffer);
-                }
-                sbc = Files.newByteChannel(filePath, StandardOpenOption.READ);
-                if (sbc instanceof FileChannel) H_FILE_CHANNEL_IMPL_UNINTERRUPTIBLE.invoke(sbc);
-                H_ZIP_FILE_SYSTEM_SET_CH.invoke(fs, sbc);
+    private void sources(MethodHandles.Lookup lookup) throws Throwable {
+        var source = Class.forName("java.util.zip.ZipFile$Source");
+        var files = (Map<?, ?>)lookup.findStaticGetter(source, "files", HashMap.class).invoke();
+        var keyFile = lookup.findGetter(Class.forName("java.util.zip.ZipFile$Source$Key"), "file", File.class);
+        var index = lookup.findGetter(source, "cen", byte[].class);
+        var setIndex = lookup.findSetter(source, "cen", byte[].class);
+        synchronized (files) {
+            for (var entry : files.entrySet()) {
+                var file = (File)keyFile.invoke(entry.getKey());
+                if (file.getName().endsWith(".jar")) share(entry.getValue(), index, setIndex);
             }
-            byte[] current_cen = (byte[]) H_ZIP_FILE_SYSTEM_CEN.invoke(fs);
-            HashCode code = Hashing.murmur3_128().hashBytes(current_cen);
-            byte[] stored_cen = CEN_CACHE.get(code);
-            if (stored_cen == null)
-                CEN_CACHE.put(code, current_cen);
-            else
-                H_ZIP_FILE_SYSTEM_SET_CEN.invoke(fs, stored_cen);
         }
-        return sbc;
+    }
+
+    private void share(Object owner, MethodHandle getter, MethodHandle setter) throws Throwable {
+        var index = (byte[])getter.invoke(owner);
+        if (index == null) return;
+        var existing = directories.putIfAbsent(Hashing.murmur3_128().hashBytes(index), index);
+        if (existing != null && existing != index && Arrays.equals(index, existing)) {
+            setter.invoke(owner, existing);
+            shared += index.length;
+        }
     }
 }

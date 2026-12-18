@@ -1,77 +1,57 @@
 package com.judiraal.yammo;
 
-import com.google.common.collect.ImmutableSet;
-import com.judiraal.yammo.mods.minecraft.LazyDataFixerBuilder;
-
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
-
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.fml.common.EventBusSubscriber;
+import com.judiraal.yammo.mods.StartupOptions;
+import net.neoforged.fml.ModList;
 import net.neoforged.fml.event.config.ModConfigEvent;
-import net.neoforged.fml.loading.FMLLoader;
-import net.neoforged.fml.loading.moddiscovery.ModFileInfo;
 import net.neoforged.neoforge.common.ModConfigSpec;
-import org.apache.commons.lang3.tuple.Pair;
 
-import java.lang.module.ModuleDescriptor;
+import java.util.List;
 import java.util.Set;
 
-@EventBusSubscriber(modid = Yammo.MOD_ID, bus = EventBusSubscriber.Bus.MOD)
-public class YammoConfig {
-    public static final YammoConfig CONFIG;
-    static final ModConfigSpec SPEC;
+public final class YammoConfig {
+    private static final ModConfigSpec.Builder BUILDER = new ModConfigSpec.Builder();
+    private static final ModConfigSpec.BooleanValue LAZY = startup("lazyDFU", "Defer DFU until needed. Structurize requires Minecraft to build DFU at startup.", StartupOptions.DEFAULTS.lazyDFU());
+    private static final ModConfigSpec.BooleanValue JARS = startup("offloadJars", "Move supported in-memory nested jars to disk.", StartupOptions.DEFAULTS.offloadJars());
+    private static final ModConfigSpec.BooleanValue ZIP = startup("deduplicateZipIndexes", "Share identical ZIP central directories.", StartupOptions.DEFAULTS.deduplicateZipIndexes());
+    private static final ModConfigSpec.BooleanValue STRUCTURES = BUILDER.comment("Cache older structure conversions when lazyDFU is enabled, including with Structurize.")
+            .define("autoStructureUpgrade", true);
+    private static final ModConfigSpec.BooleanValue ASYNC = BUILDER.comment("Offload scan compression and disk writes. World access stays on the server thread.")
+            .define("asyncStructureUpgrade", false);
+    private static final ModConfigSpec.BooleanValue DISPLAY = BUILDER.comment("Show structure scan progress in singleplayer.")
+            .define("displayStructureUpgradeMessage", true);
+    private static final ModConfigSpec.BooleanValue FIXES = BUILDER.comment("Master switch for optional Curios and Iron's Spells optimizations.")
+            .define("fixMemoryIssues", true);
+    private static final ModConfigSpec.BooleanValue CURIOS = BUILDER.define("optimizeCuriosLookup", true);
+    private static final ModConfigSpec.BooleanValue RING = BUILDER.define("optimizeInvisibilityRing", true);
+    private static final ModConfigSpec.ConfigValue<List<? extends String>> FILTER = BUILDER
+            .comment("Namespaces to omit from function tags and scheduled function callbacks. Empty keeps everything.")
+            .defineListAllowEmpty("removeFunctionDatapacks", List.of(), () -> "", value -> value instanceof String);
+    static final ModConfigSpec SPEC = BUILDER.build();
 
-    static {
-        Pair<YammoConfig, ModConfigSpec> pair =
-                new ModConfigSpec.Builder().configure(YammoConfig::new);
-        CONFIG = pair.getLeft();
-        SPEC = pair.getRight();
+    private static ModConfigSpec.BooleanValue startup(String name, String description, boolean defaultValue) {
+        return BUILDER.comment(description + " Requires restart.").gameRestart().define(name, defaultValue);
     }
 
-    public static ModConfigSpec.BooleanValue lazyDFU;
-    public static ModConfigSpec.BooleanValue autoStructureUpgrade;
-    public static ModConfigSpec.BooleanValue asyncStructureUpgrade;
-    public static ModConfigSpec.BooleanValue displayStructureUpgradeMessage;
-    public static ModConfigSpec.BooleanValue fixMemoryIssues;
-    private static ModConfigSpec.ConfigValue<List<String>> removeFunctionDatapacksList;
-    public static Set<String> removeFunctionDatapacks;
+    /** Early callbacks see inert behavior. Reload publishes a complete immutable set of options. */
+    public record Options(boolean structures, boolean async, boolean display, boolean curios, boolean ring, Set<String> namespaces) {}
+    private static volatile Options options = new Options(false, false, false, false, false, Set.of());
 
-    public static boolean fixColdSweatBlockTemp;
-    public static boolean fixCuriosSlowFirstCurio;
-
-    private YammoConfig(final ModConfigSpec.Builder builder) {
-        lazyDFU = builder.comment("Whether the DFU should be loaded lazily.")
-                .define("lazyDFU", true);
-        autoStructureUpgrade = builder.comment("Should automatic upgrading of structures be stored on disk to limit DFU loading in the future.")
-                .define("autoStructureUpgrade", true);
-        asyncStructureUpgrade = builder.comment("Should the structure scan be done async to the server thread. Might be faster but likely more unstable with less RAM.")
-                .define("asyncStructureUpgrade", false);
-        displayStructureUpgradeMessage = builder.comment("Send a visible system message to inform the user of the structure scan start and completion.")
-                .define("displayStructureUpgradeMessage", true);
-        fixMemoryIssues = builder.comment("Fix multiple issues caused by mods caching objects that prevent the correct disposal of dimensions and integrated servers.")
-                .define("fixMemoryIssues", true);
-        removeFunctionDatapacksList = builder.comment("Set of mod IDs whose datapack functions should be removed.")
-                .define("removeFunctionDatapacks", new ArrayList<>());
-        builder.build();
+    public static Options options() {
+        return options;
     }
 
-    @SubscribeEvent
-    static void onLoad(final ModConfigEvent event) {
-        if (!lazyDFU.get()) LazyDataFixerBuilder.forceDFU();
-        fixColdSweatBlockTemp = fixMemoryIssues.get() && !isBlockTempFixedByMoreSweat();
-        fixCuriosSlowFirstCurio = fixMemoryIssues.get() && !isBlockTempFixedByMoreSweat();
-        removeFunctionDatapacks = ImmutableSet.copyOf(removeFunctionDatapacksList.get());
-    }
-
-    private static boolean isBlockTempFixedByMoreSweat() {
-        ModFileInfo info = FMLLoader.getLoadingModList().getModFileById("moresweatcompat");
-        if (info == null) return false;
-        try {
-            return ModuleDescriptor.Version.parse(info.versionString()).compareTo(ModuleDescriptor.Version.parse("1.0.5")) < 0;
-        } catch (Exception e) {
-            return false;
+    static void configure(ModConfigEvent event) {
+        if (event.getConfig().getSpec() != SPEC || event instanceof ModConfigEvent.Unloading) return;
+        var startup = StartupOptions.current();
+        boolean fixes = FIXES.get();
+        options = new Options(STRUCTURES.get() && startup.lazyDFU(), ASYNC.get(), DISPLAY.get(),
+                fixes && CURIOS.get(), fixes && RING.get(), Set.copyOf(FILTER.get()));
+        boolean deferred = startup.deferDfu(ModList.get().isLoaded("structurize"));
+        String mode = deferred ? "deferred" : startup.lazyDFU() ? "Minecraft (Structurize)" : "Minecraft";
+        Yammo.LOGGER.info("YAMO DFU={}, structure cache={}, async writes={}, Curios={}, ring={}, filtered namespaces={}",
+                mode, options.structures(), options.async(), options.curios(), options.ring(), options.namespaces());
+        if (!startup.equals(new StartupOptions(LAZY.get(), JARS.get(), ZIP.get()))) {
+            Yammo.LOGGER.info("YAMO startup options differ from the loaded configuration. Restart to apply changes.");
         }
     }
 }

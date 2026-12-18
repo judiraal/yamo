@@ -7,42 +7,27 @@ import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 
 import java.util.List;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 public class ConditionalMixin implements IMixinConfigPlugin {
-    private static final Pattern MIXIN_PATTERN = Pattern.compile("mixin\\.([^.]+)");
-
-    @Override
-    public void onLoad(String mixinPackage) {
-    }
-
-    @Override
-    public String getRefMapperConfig() {
-        return null;
+    private static boolean present(String id) {
+        return FMLLoader.getLoadingModList().getModFileById(id) != null;
     }
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        Matcher matcher = MIXIN_PATTERN.matcher(mixinClassName);
-        if (matcher.find()) return FMLLoader.getLoadingModList().getModFileById(matcher.group(1)) != null;
-        return false;
+        return switch (mixinClassName.substring(mixinClassName.lastIndexOf('.') + 1)) {
+            case "DataFixersMixin", "RegistrationMixin" -> StartupOptions.current().deferDfu(present("structurize"));
+            case "StructureTemplateManagerMixin" -> StartupOptions.current().lazyDFU();
+            case "CurioInventoryCapabilityMixin" -> present("curios");
+            case "InvisibilityRingMixin" -> present("curios") && present("irons_spellbooks");
+            default -> true;
+        };
     }
 
-    @Override
-    public void acceptTargets(Set<String> myTargets, Set<String> otherTargets) {
-    }
-
-    @Override
-    public List<String> getMixins() {
-        return null;
-    }
-
-    @Override
-    public void preApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
-    }
-
-    @Override
-    public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
-    }
+    @Override public void onLoad(String mixinPackage) {}
+    @Override public String getRefMapperConfig() { return null; }
+    @Override public void acceptTargets(Set<String> myTargets, Set<String> otherTargets) {}
+    @Override public List<String> getMixins() { return null; }
+    @Override public void preApply(String target, ClassNode node, String name, IMixinInfo info) {}
+    @Override public void postApply(String target, ClassNode node, String name, IMixinInfo info) {}
 }

@@ -1,46 +1,73 @@
 # Yet Another Memory Optimization (YAMO)
 
-YAMO is an attempt to further optimize memory usage. It
-has two main features that can cut memory in (large) modpacks. The methods
-employed are somewhat hacky, so no guarantees that this works everywhere.
+YAMO 1.1.0 targets Minecraft Java 1.21.1 on NeoForge and Java 21. It reduces
+retained memory in packs with nested JARs and defers Minecraft's DataFixerUpper
+(DFU) when nothing needs it. It can run on a client or a dedicated server.
 
-To fully experience what YAMO can do to free up memory you should create a new
-world with your pack, fly around a bit in creative, wait for a minute and then
-close and restart the game (for an explanation, see below).
+## Upgrading from 1.0.x
 
-### In-memory JAR files
+Back up worlds and `options.txt` before testing on an existing instance. Close
+the game or server, replace the previous YAMO JAR and keep
+`config/yammo-common.toml`. Existing keys are supported. NeoForge adds missing
+settings. Restart after changing startup options. Clients and servers each
+read their own local config.
 
-Mods are distributed as JAR files. The JAR loading mechanism that is part of
-NeoForge (and Forge) loads some inner JAR resources by keeping the entire file
-in memory. Most mods don't use this inner JAR mechanism, but some do. This can
-add up to hundreds of MBs in a large modpack.
+A schema request now always receives Minecraft's real schema for that version.
+Mods that ask for one early can bring forward the cost of building DFU. This
+also applies to schema validation in development environments. The old
+placeholder schema could break mods adding their own data migrations.
 
-The solution in YAMO is to store the in-memory JAR on disk in the 'cache/mods'
-subdirectory. Changes in the original JARs should be detected and the cache dir
-should be updated correctly. Deleting the cache dir is also fine, since it will
-be rebuild on the next run.
+When Structurize is installed, YAMO lets Minecraft build its own DataFixerUpper
+at startup so Structurize can check the latest schema. Leave `lazyDFU` enabled
+to keep the structure cache. YAMO's JAR and ZIP settings are independent.
+This does not restore blocks that an old blueprint references by a removed ID.
 
-A further improvement to the JAR loading is in the in-memory index of the
-underlying ZIP structure. The JARs may be loaded multiple times from different
-places (might depend on JDK). When this is detected the ZIP index is deduped
-(which can be a couple of MBs for larger mods, e.g. MineColonies).
+## Configuration
 
-### Attempt to load the DFU (DataFixerUpper) only when required
+| Key | Default | Effect |
+| --- | --- | --- |
+| `lazyDFU` | `true` | Startup. Without Structurize, delay the original factory until a schema, a migration or an explicit optimization needs it. Setting this to false skips all three DFU-related mixins, including the structure cache. |
+| `offloadJars` | `true` | Startup. Transfer supported in-memory nested JARs to verified disk files. |
+| `deduplicateZipIndexes` | `true` | Startup. Share byte-identical ZIP central directories. |
+| `autoStructureUpgrade` | `true` | Cache older Minecraft structure conversions when `lazyDFU` is enabled, including with Structurize. A cache miss can start a gradual scan on the server. |
+| `asyncStructureUpgrade` | `false` | Compress and write snapshots on a bounded worker. The scan accesses the world on the server thread in both modes. |
+| `displayStructureUpgradeMessage` | `true` | Show scan progress to the singleplayer owner. |
+| `fixMemoryIssues` | `true` | Master switch for the two optional equipment integrations below. |
+| `optimizeCuriosLookup` | `true` | Use a live item predicate to avoid allocating a default stack and computing a cache key. |
+| `optimizeInvisibilityRing` | `true` | Check the local player's current Iron's Spells invisibility ring directly through Curios. |
+| `removeFunctionDatapacks` | `[]` | Advanced gameplay setting. Omit listed namespaces from function tag lookups and from scheduling individual functions. Direct function calls remain available. Reload datapacks after changes. |
 
-The DFU is responsible for upgrading NBT from older game versions to the
-current version on-the-fly. This is required when you load an old world where
-chunks, including blocks and entities, require updating. It is a complex
-rule-based process which requires 100Mb+ of RAM to store the rules efficiently
-so that the updating itself is fast. It has been much improved in terms of
-loading speed as well, so the need to load it lazily is smaller. To save memory
-this mod still attempts to load it only when required.
+The three startup switches are read before normal config events. A missing file
+uses defaults. A read or parse failure disables these optimizations for that
+launch. NeoForge still handles its own config validation and errors.
 
-Because most mods that contain structures have NBT data from older versions it
-turns out that the DFU is required very quickly when you have some of those mods
-in your pack. When YAMO detects an old NBT structure it loads the DFU
-dynamically and then attempts to write all updated NBT structure data to the
-'cache/structures' subdirectory. This process can take up to a minute and
-happens mostly in the background. The result is that all structures in your
-modpack are now available in the most recent NBT version and the DFU would not
-be required on the next run.
+## Storage and compatibility
 
+* The JAR pass runs once during setup. It relies on private Java 21 and loader
+  internals. YAMO skips unsupported layouts, busy filesystems and failed cache
+  writes. Look for the moved JAR count and shared index bytes in the log.
+  These numbers describe data processed. Actual heap savings vary by pack.
+* Minecraft selects the world file or datapack and owns mutable templates.
+  YAMO no longer replaces that repository or expires edited templates after ten
+  seconds. Other mods can still change its retention policy.
+* The structure cache covers only the DFU conversion inside Minecraft's
+  structure reader. The key includes source contents, source and target data
+  versions and the loaded mod IDs and versions. Current and future data bypass
+  the cache. Mod hooks around the conversion still run. The old cache keyed by
+  structure name is ignored. Large templates or a full write queue can skip
+  caching. An actual migration failure is passed back to the caller.
+* While the game and server are closed, YAMO's entries under `cache/mods`
+  and `cache/structures/v2` can be removed. They are disposable. Clear the
+  structure cache if replacing a mod with a different migration implementation
+  under the same mod version. Keep world data separate from these caches.
+* To diagnose a migration problem, set `lazyDFU = false` and restart. For ZIP
+  issues, disable `offloadJars` and `deduplicateZipIndexes` independently.
+  Include the relevant versions, startup settings and first error in an
+  [issue report](https://github.com/judiraal/yamo/issues).
+
+## Verification
+
+The Gradle `check` and `build` tasks include `contractTests`. The tests use
+Minecraft's DFU and Java 21 ZIP filesystems and write only temporary test data.
+See [1.1.0 verification](docs/1.1.0-verification.md) for the integration
+matrix, known limitations and remaining checks.

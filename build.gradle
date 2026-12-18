@@ -130,3 +130,23 @@ idea {
         downloadJavadoc = true
     }
 }
+
+tasks.register('contractTests', JavaExec) {
+    group = 'verification'
+    description = 'Checks the DFU, config, structure and embedded-jar contracts with Java 21.'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.judiraal.yammo.mods.minecraft.ContractTests'
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+    workingDir = layout.buildDirectory.get().asFile
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('contractTests')
+}
+
+tasks.named('jar', Jar) {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+    from('LICENSE') { into 'META-INF' }
+}

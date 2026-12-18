@@ -1,6 +1,6 @@
 package com.judiraal.yammo;
 
-import com.judiraal.yammo.mods.ConditionalSubscribers;
+import com.judiraal.yammo.mods.minecraft.FixUnionFileSystemProvider;
 import com.mojang.logging.LogUtils;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
@@ -13,8 +13,9 @@ public class Yammo {
     public static final Logger LOGGER = LogUtils.getLogger();
     public static final String MOD_ID = "yammo";
 
-    public Yammo(IEventBus modEventBus, ModContainer modContainer) {
-        ConditionalSubscribers.inject(modContainer);
-        modContainer.registerConfig(ModConfig.Type.COMMON, YammoConfig.SPEC);
+    public Yammo(ModContainer container, IEventBus modBus) {
+        modBus.addListener(YammoConfig::configure);
+        modBus.addListener(FixUnionFileSystemProvider::setup);
+        container.registerConfig(ModConfig.Type.COMMON, YammoConfig.SPEC);
     }
 }
